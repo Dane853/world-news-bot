@@ -6,11 +6,12 @@ import html
 import requests
 import feedparser
 from datetime import datetime, timezone, timedelta
+from time import mktime
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHANNEL = os.environ["TELEGRAM_CHANNEL"]
-RSS_URL = "https://news.google.com/rss?hl=fa&gl=US&ceid=US:fa"
 
+RSS_URL = "https://news.google.com/rss?hl=fa&gl=IR&ceid=IR:fa"
 SEEN_FILE = "seen.json"
 
 def clean(text):
@@ -18,14 +19,60 @@ def clean(text):
     text = html.unescape(text)
     return re.sub(r"\s+", " ", text).strip()
 
+def translate_to_farsi(text):
+    if not text:
+        return ""
+
+    try:
+        response = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={
+                "client": "gtx",
+                "sl": "auto",
+                "tl": "fa",
+                "dt": "t",
+                "q": text
+            },
+            timeout=20
+        )
+        response.raise_for_status()
+        data = response.json()
+        translated = "".join(
+            part[0] for part in data[0] if part[0]
+        )
+        return translated.strip() or text
+    except Exception:
+        return text
+
+def shorten(text, limit=350):
+    text = clean(text)
+    if not text:
+        return "توضیحات بیشتری از منبع خبر دریافت نشد."
+
+    sentences = re.split(r"(?<=[.!?؟])\s+", text)
+    short_text = " ".join(sentences[:2])
+
+    if len(short_text) > limit:
+        short_text = short_text[:limit].rsplit(" ", 1)[0] + "..."
+
+    return short_text
+
 def send_message(text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    response = requests.post(url, data={
-        "chat_id": CHANNEL,
-        "text": text,
-        "disable_web_page_preview": False
-    }, timeout=30)
+
+    response = requests.post(
+        url,
+        data={
+            "chat_id": CHANNEL,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        },
+        timeout=30
+    )
+
     response.raise_for_status()
+
     if not response.json().get("ok"):
         raise RuntimeError("Telegram send failed")
 
@@ -42,15 +89,17 @@ def main():
 
     for item in feed.entries:
         link = item.get("link", "")
+
         if not link or link in seen:
             continue
 
         published = item.get("published_parsed")
+
         if published:
-            from time import mktime
             published_at = datetime.fromtimestamp(
                 mktime(published), timezone.utc
             )
+
             if now - published_at > timedelta(hours=24):
                 continue
 
@@ -61,36 +110,35 @@ def main():
         reverse=True
     )
 
-    # فقط سه خبر جدید در اجرای اول
     limit = 3 if not seen else 5
 
     for item in new_items[:limit]:
         title = clean(item.get("title", ""))
         summary = clean(item.get("summary", ""))
+
+        source_data = item.get("source", {})
         source = clean(
-            item.get("source", {}).get("title", "Google News")
+            source_data.get("title", "Google News")
+            if hasattr(source_data, "get")
+            else "Google News"
         )
-        link = item.get("link", "")
 
         if not title:
             continue
 
-        if summary:
-            summary = summary[:650]
-        else:
-            summary = "برای جزئیات بیشتر، متن خبر را در منبع اصلی بخوانید."
+        title_fa = translate_to_farsi(title)
+        summary_fa = translate_to_farsi(summary)
+        summary_fa = shorten(summary_fa)
 
         message = (
             "🌍 <b>اخبار جهان</b>\n\n"
-            f"📰 <b>{html.escape(title)}</b>\n\n"
-            f"📝 {html.escape(summary)}\n\n"
-            f"📌 منبع: {html.escape(source)}\n"
-            f"🔗 <a href=\"{html.escape(link, quote=True)}\">مشاهده خبر اصلی</a>\n\n"
-            "🌐 World News"
+            f"📰 <b>{html.escape(title_fa)}</b>\n\n"
+            f"📝 {html.escape(summary_fa)}\n\n"
+            f"📌 منبع: {html.escape(source)}"
         )
 
         send_message(message)
-        seen.add(link)
+        seen.add(item.get("link", ""))
 
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(list(seen)[-2000:], f, ensure_ascii=False)
