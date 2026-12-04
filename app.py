@@ -17,7 +17,7 @@ CF_ACCOUNT = os.environ["CLOUDFLARE_ACCOUNT_ID"]
 RSS_URL = "https://news.google.com/rss?hl=fa&gl=IR&ceid=IR:fa"
 SEEN_FILE = "seen.json"
 
-MODEL = "@cf/meta/llama-3.1-8b-instruct"
+MODEL = "@cf/qwen/qwen3.8-27b"
 AI_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/"
     f"{CF_ACCOUNT}/ai/v1/chat/completions"
