@@ -24,7 +24,7 @@ CF_ACCOUNT = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
 GROQ_KEY = os.getenv("GROQ_API_KEY", "")
 
 CF_MODEL = "@cf/qwen/qwen3.8-27b"
-GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODEL = "openai/gpt-oss-120b"
 
 CF_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/"
@@ -374,12 +374,32 @@ def call_ai(provider, prompt):
 
     result = response.json()
 
-    content = result["choices"][0]["message"]["content"].strip()
+    choices = result.get("choices") or []
 
-    content = re.sub(r"^```(?:json)?\s*", "", content)
-    content = re.sub(r"\s*```$", "", content)
+if not choices:
+    raise RuntimeError("AI returned no choices")
 
-    return json.loads(content)
+message = choices[0].get("message") or {}
+content = message.get("content")
+
+if isinstance(content, list):
+    content = "".join(
+        part.get("text", "")
+        for part in content
+        if isinstance(part, dict)
+    )
+
+if not isinstance(content, str) or not content.strip():
+    raise RuntimeError(
+        f"AI returned empty content. "
+        f"Finish reason: {choices[0].get('finish_reason')}"
+    )
+
+content = content.strip()
+content = re.sub(r"^```(?:json)?\s*", "", content)
+content = re.sub(r"\s*```$", "", content)
+
+return json.loads(content)
 
 
 def summarize(items, state):
