@@ -291,9 +291,7 @@ def main():
                 f"{emoji} <b>{html.escape(category)}</b>\n\n"
                 f"📰 <b>{html.escape(title)}</b>\n\n"
                 f"📝 {html.escape(summary)}\n\n"
-                f"📌 منبع: {html.escape(clean(source))}\n"
-                f'<a href="{html.escape(link, quote=True)}">'
-                f"مشاهده خبر</a>"
+                f"📌 منبع: {html.escape(clean(source))}"
             )
 
             send_message(message)
