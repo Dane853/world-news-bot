@@ -3,59 +3,179 @@ import os
 import json
 import re
 import html
+import calendar
 import requests
 import feedparser
+from difflib import SequenceMatcher
 from datetime import datetime, timezone, timedelta
-from time import mktime
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHANNEL = os.environ["TELEGRAM_CHANNEL"]
+CF_TOKEN = os.environ["CLOUDFLARE_API_TOKEN"]
+CF_ACCOUNT = os.environ["CLOUDFLARE_ACCOUNT_ID"]
 
 RSS_URL = "https://news.google.com/rss?hl=fa&gl=IR&ceid=IR:fa"
 SEEN_FILE = "seen.json"
+
+MODEL = "@cf/meta/llama-3.1-8b-instruct"
+AI_URL = (
+    f"https://api.cloudflare.com/client/v4/accounts/"
+    f"{CF_ACCOUNT}/ai/v1/chat/completions"
+)
+
+CATEGORIES = {
+    "سیاست": "🏛",
+    "اقتصاد": "💰",
+    "فناوری": "💻",
+    "علم": "🔬",
+    "ورزش": "⚽",
+    "حوادث": "🚨",
+    "محیط زیست": "🌱",
+    "سلامت": "🏥",
+    "سایر": "🌍"
+}
+
 
 def clean(text):
     text = re.sub(r"<[^>]+>", " ", text or "")
     text = html.unescape(text)
     return re.sub(r"\s+", " ", text).strip()
 
-def translate_to_farsi(text):
-    if not text:
-        return ""
+
+def load_history():
+    if not os.path.exists(SEEN_FILE):
+        return set(), []
 
     try:
-        response = requests.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={
-                "client": "gtx",
-                "sl": "auto",
-                "tl": "fa",
-                "dt": "t",
-                "q": text
-            },
-            timeout=20
-        )
-        response.raise_for_status()
-        data = response.json()
-        translated = "".join(
-            part[0] for part in data[0] if part[0]
-        )
-        return translated.strip() or text
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        # سازگاری با نسخهٔ قدیمی که فقط فهرست لینک‌ها داشت
+        if isinstance(data, list):
+            return set(data), []
+
+        return set(data.get("links", [])), data.get("titles", [])
+
     except Exception:
-        return text
+        return set(), []
 
-def shorten(text, limit=350):
-    text = clean(text)
-    if not text:
-        return "توضیحات بیشتری از منبع خبر دریافت نشد."
 
-    sentences = re.split(r"(?<=[.!?؟])\s+", text)
-    short_text = " ".join(sentences[:2])
+def save_history(links, titles):
+    data = {
+        "links": list(links)[-2000:],
+        "titles": titles[-1000:]
+    }
 
-    if len(short_text) > limit:
-        short_text = short_text[:limit].rsplit(" ", 1)[0] + "..."
+    with open(SEEN_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
 
-    return short_text
+
+def is_similar(title, old_titles):
+    normalized = re.sub(r"[^\w\s]", "", title.lower())
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+
+    for old in old_titles:
+        old_normalized = re.sub(r"[^\w\s]", "", old.lower())
+        old_normalized = re.sub(r"\s+", " ", old_normalized).strip()
+
+        if normalized and old_normalized:
+            if SequenceMatcher(
+                None, normalized, old_normalized
+            ).ratio() >= 0.84:
+                return True
+
+    return False
+
+
+def summarize_with_ai(items):
+    news_data = []
+
+    for i, item in enumerate(items):
+        source_data = item.get("source", {})
+        source = (
+            source_data.get("title", "Google News")
+            if hasattr(source_data, "get")
+            else "Google News"
+        )
+
+        news_data.append({
+            "id": i,
+            "title": clean(item.get("title", "")),
+            "description": clean(item.get("summary", "")),
+            "source": clean(source)
+        })
+
+    prompt = f"""
+خبرهای زیر را بررسی کن و فقط خبرهای مهم و قابل انتشار را انتخاب کن.
+
+قوانین:
+- خروجی حتماً JSON معتبر باشد و هیچ متن اضافه‌ای ننویس.
+- خبرهای تکراری یا بسیار مشابه را فقط یک بار نگه دار.
+- خبرهای کم‌اهمیت، شایعات، تبلیغات و خبرهای بدون اطلاعات کافی را حذف کن.
+- فقط از اطلاعات داده‌شده استفاده کن؛ چیزی اختراع نکن.
+- عنوان را به فارسی روان و کوتاه بنویس.
+- خلاصه فقط یک جملهٔ کوتاه و طبیعی فارسی باشد.
+- از ترجمهٔ کلمه‌به‌کلمه و عبارت‌های اضافی خودداری کن.
+- دسته‌بندی فقط یکی از این موارد باشد:
+  سیاست، اقتصاد، فناوری، علم، ورزش، حوادث،
+  محیط زیست، سلامت، سایر
+- اهمیت را از ۱ تا ۵ تعیین کن.
+- فقط خبرهایی با اهمیت ۳ یا بیشتر را نگه دار.
+
+ساختار خروجی:
+{{
+  "items": [
+    {{
+      "id": 0,
+      "keep": true,
+      "category": "فناوری",
+      "importance": 4,
+      "title": "عنوان فارسی کوتاه",
+      "summary": "خلاصهٔ یک‌جمله‌ای فارسی."
+    }}
+  ]
+}}
+
+خبرها:
+{json.dumps(news_data, ensure_ascii=False)}
+"""
+
+    response = requests.post(
+        AI_URL,
+        headers={
+            "Authorization": f"Bearer {CF_TOKEN}",
+            "Content-Type": "application/json"
+        },
+        json={
+            "model": MODEL,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "تو دبیر حرفه‌ای یک رسانه خبری فارسی هستی."
+                },
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ],
+            "temperature": 0.2,
+            "max_tokens": 1800
+        },
+        timeout=90
+    )
+
+    response.raise_for_status()
+    result = response.json()
+
+    content = result["choices"][0]["message"]["content"]
+    content = content.strip()
+
+    # حذف احتمالی علامت‌های Markdown
+    content = re.sub(r"^```(?:json)?\s*", "", content)
+    content = re.sub(r"\s*```$", "", content)
+
+    return json.loads(content)
+
 
 def send_message(text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
@@ -76,72 +196,119 @@ def send_message(text):
     if not response.json().get("ok"):
         raise RuntimeError("Telegram send failed")
 
+
 def main():
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            seen = set(json.load(f))
-    else:
-        seen = set()
+    seen_links, seen_titles = load_history()
 
     feed = feedparser.parse(RSS_URL)
     now = datetime.now(timezone.utc)
-    new_items = []
+
+    candidates = []
 
     for item in feed.entries:
         link = item.get("link", "")
-
-        if not link or link in seen:
+        if not link or link in seen_links:
             continue
 
         published = item.get("published_parsed")
 
         if published:
             published_at = datetime.fromtimestamp(
-                mktime(published), timezone.utc
+                calendar.timegm(published),
+                timezone.utc
             )
 
             if now - published_at > timedelta(hours=24):
                 continue
 
-        new_items.append(item)
+        if not clean(item.get("title", "")):
+            continue
 
-    new_items.sort(
+        candidates.append(item)
+
+    candidates.sort(
         key=lambda x: x.get("published_parsed") or (),
         reverse=True
     )
 
-    limit = 3 if not seen else 5
+    # در هر اجرا حداکثر ۸ خبر برای هوش مصنوعی
+    candidates = candidates[:8]
 
-    for item in new_items[:limit]:
-        title = clean(item.get("title", ""))
-        summary = clean(item.get("summary", ""))
+    if not candidates:
+        print("No new news.")
+        return
 
-        source_data = item.get("source", {})
-        source = clean(
-            source_data.get("title", "Google News")
-            if hasattr(source_data, "get")
-            else "Google News"
-        )
+    print(f"Sending {len(candidates)} news items to AI...")
 
-        if not title:
-            continue
+    # اگر درخواست هوش مصنوعی شکست بخورد، خبرها را منتشر نمی‌کنیم
+    ai_result = summarize_with_ai(candidates)
+    results = ai_result.get("items", [])
 
-        title_fa = translate_to_farsi(title)
-        summary_fa = translate_to_farsi(summary)
-        summary_fa = shorten(summary_fa)
+    published_count = 0
 
-        message = (
-            "🌍 <b>اخبار جهان</b>\n\n"
-            f"📰 <b>{html.escape(title_fa)}</b>\n\n"
-            f"📝 {html.escape(summary_fa)}\n\n"
-            f"📌 منبع: {html.escape(source)}"
-        )
+    for result in results:
+        try:
+            index = int(result.get("id", -1))
 
-        send_message(message)
-        seen.add(item.get("link", ""))
+            if index < 0 or index >= len(candidates):
+                continue
 
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(seen)[-2000:], f, ensure_ascii=False)
+            item = candidates[index]
+            link = item.get("link", "")
+
+            if not result.get("keep", False):
+                seen_links.add(link)
+                continue
+
+            title = clean(result.get("title", ""))
+            summary = clean(result.get("summary", ""))
+            category = clean(result.get("category", "سایر"))
+
+            importance = int(result.get("importance", 0))
+
+            if not title or not summary or importance < 3:
+                seen_links.add(link)
+                continue
+
+            if category not in CATEGORIES:
+                category = "سایر"
+
+            if is_similar(title, seen_titles):
+                seen_links.add(link)
+                continue
+
+            source_data = item.get("source", {})
+            source = (
+                source_data.get("title", "Google News")
+                if hasattr(source_data, "get")
+                else "Google News"
+            )
+
+            emoji = CATEGORIES[category]
+
+            message = (
+                f"🌍 <b>اخبار جهان</b>\n\n"
+                f"{emoji} <b>{html.escape(category)}</b>\n\n"
+                f"📰 <b>{html.escape(title)}</b>\n\n"
+                f"📝 {html.escape(summary)}\n\n"
+                f"📌 منبع: {html.escape(clean(source))}\n"
+                f'<a href="{html.escape(link, quote=True)}">'
+                f"مشاهده خبر</a>"
+            )
+
+            send_message(message)
+
+            seen_links.add(link)
+            seen_titles.append(title)
+            published_count += 1
+
+        except Exception as error:
+            print(f"Skipping one item: {error}")
+
+    save_history(seen_links, seen_titles)
+
+    print(f"Published {published_count} news items.")
+
 
 if __name__ == "__main__":
     main()
