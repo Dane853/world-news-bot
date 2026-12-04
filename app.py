@@ -1,27 +1,36 @@
 
 import os
-import json
 import re
+import json
 import html
 import calendar
 import requests
 import feedparser
-from difflib import SequenceMatcher
+
 from datetime import datetime, timezone, timedelta
+from difflib import SequenceMatcher
+
+# ---------------- CONFIG ----------------
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHANNEL = os.environ["TELEGRAM_CHANNEL"]
+
 CF_TOKEN = os.environ["CLOUDFLARE_API_TOKEN"]
 CF_ACCOUNT = os.environ["CLOUDFLARE_ACCOUNT_ID"]
 
 RSS_URL = "https://news.google.com/rss?hl=fa&gl=IR&ceid=IR:fa"
-SEEN_FILE = "seen.json"
 
 MODEL = "@cf/qwen/qwen3.8-27b"
+
 AI_URL = (
     f"https://api.cloudflare.com/client/v4/accounts/"
     f"{CF_ACCOUNT}/ai/v1/chat/completions"
 )
+
+STATE_FILE = "seen.json"
+
+DAILY_NEURON_LIMIT = 8000
+MAX_NEWS_PER_RUN = 8
 
 CATEGORIES = {
     "سیاست": "🏛",
@@ -35,6 +44,7 @@ CATEGORIES = {
     "سایر": "🌍"
 }
 
+# ---------------- TEXT ----------------
 
 def clean(text):
     text = re.sub(r"<[^>]+>", " ", text or "")
@@ -42,56 +52,141 @@ def clean(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def load_history():
-    if not os.path.exists(SEEN_FILE):
-        return set(), []
-
-    try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        # سازگاری با نسخهٔ قدیمی که فقط فهرست لینک‌ها داشت
-        if isinstance(data, list):
-            return set(data), []
-
-        return set(data.get("links", [])), data.get("titles", [])
-
-    except Exception:
-        return set(), []
+def normalize(text):
+    text = clean(text).lower()
+    text = text.replace("ي", "ی").replace("ك", "ک")
+    text = re.sub(r"[^\w\s]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def save_history(links, titles):
-    data = {
-        "links": list(links)[-2000:],
-        "titles": titles[-1000:]
-    }
+def is_duplicate(title, old_titles):
+    current = normalize(title)
 
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-
-
-def is_similar(title, old_titles):
-    normalized = re.sub(r"[^\w\s]", "", title.lower())
-    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if not current:
+        return False
 
     for old in old_titles:
-        old_normalized = re.sub(r"[^\w\s]", "", old.lower())
-        old_normalized = re.sub(r"\s+", " ", old_normalized).strip()
+        previous = normalize(old)
 
-        if normalized and old_normalized:
-            if SequenceMatcher(
-                None, normalized, old_normalized
-            ).ratio() >= 0.84:
-                return True
+        if not previous:
+            continue
+
+        similarity = SequenceMatcher(
+            None, current, previous
+        ).ratio()
+
+        if similarity >= 0.84:
+            return True
 
     return False
 
 
-def summarize_with_ai(items):
+# ---------------- HISTORY ----------------
+
+def load_state():
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    if not os.path.exists(STATE_FILE):
+        return {
+            "links": [],
+            "titles": [],
+            "usage": {
+                "date": today,
+                "neurons": 0,
+                "blocked": False
+            }
+        }
+
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        # سازگاری با تاریخچه نسخه قدیمی
+        if isinstance(data, list):
+            data = {
+                "links": data,
+                "titles": [],
+                "usage": {}
+            }
+
+        data.setdefault("links", [])
+        data.setdefault("titles", [])
+        data.setdefault("usage", {})
+
+        if data["usage"].get("date") != today:
+            data["usage"] = {
+                "date": today,
+                "neurons": 0,
+                "blocked": False
+            }
+
+        return data
+
+    except Exception as error:
+        print("History loading error:", error)
+
+        return {
+            "links": [],
+            "titles": [],
+            "usage": {
+                "date": today,
+                "neurons": 0,
+                "blocked": False
+            }
+        }
+
+
+def save_state(state):
+    state["links"] = state["links"][-2000:]
+    state["titles"] = state["titles"][-1000:]
+
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+
+
+# ---------------- TELEGRAM ----------------
+
+def send_message(text):
+    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
+    response = requests.post(
+        url,
+        data={
+            "chat_id": CHANNEL,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
+        },
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError("Telegram send failed")
+
+
+# ---------------- AI ----------------
+
+def summarize_with_ai(items, state):
+
+    usage = state["usage"]
+
+    if usage.get("blocked"):
+        print("AI paused because usage data is unavailable.")
+        return None
+
+    if usage["neurons"] >= DAILY_NEURON_LIMIT:
+        print("Daily AI limit reached.")
+        return None
+
     news_data = []
 
     for i, item in enumerate(items):
         source_data = item.get("source", {})
+
         source = (
             source_data.get("title", "Google News")
             if hasattr(source_data, "get")
@@ -106,23 +201,29 @@ def summarize_with_ai(items):
         })
 
     prompt = f"""
-خبرهای زیر را بررسی کن و فقط خبرهای مهم و قابل انتشار را انتخاب کن.
+تو دبیر حرفه‌ای یک رسانه خبری فارسی هستی.
+
+خبرهای زیر را بررسی کن.
 
 قوانین:
-- خروجی حتماً JSON معتبر باشد و هیچ متن اضافه‌ای ننویس.
-- خبرهای تکراری یا بسیار مشابه را فقط یک بار نگه دار.
-- خبرهای کم‌اهمیت، شایعات، تبلیغات و خبرهای بدون اطلاعات کافی را حذف کن.
-- فقط از اطلاعات داده‌شده استفاده کن؛ چیزی اختراع نکن.
-- عنوان را به فارسی روان و کوتاه بنویس.
-- خلاصه فقط یک جملهٔ کوتاه و طبیعی فارسی باشد.
-- از ترجمهٔ کلمه‌به‌کلمه و عبارت‌های اضافی خودداری کن.
-- دسته‌بندی فقط یکی از این موارد باشد:
-  سیاست، اقتصاد، فناوری، علم، ورزش، حوادث،
-  محیط زیست، سلامت، سایر
+- فقط خبرهای مهم و قابل انتشار را انتخاب کن.
+- تبلیغات، شایعات و خبرهای کم‌اهمیت را حذف کن.
+- خبرهای تکراری را فقط یک بار نگه دار.
+- از اطلاعات داده‌شده فراتر نرو و چیزی اختراع نکن.
+- عنوان را کوتاه و طبیعی به فارسی بنویس.
+- خلاصه فقط یک جمله کوتاه و روان باشد.
+- از ترجمه کلمه‌به‌کلمه خودداری کن.
+- اگر خبر مهم جهانی نیست، حذفش کن.
 - اهمیت را از ۱ تا ۵ تعیین کن.
-- فقط خبرهایی با اهمیت ۳ یا بیشتر را نگه دار.
+- فقط خبرهای اهمیت ۳ یا بیشتر را نگه دار.
 
-ساختار خروجی:
+دسته‌بندی فقط یکی از این موارد باشد:
+سیاست، اقتصاد، فناوری، علم، ورزش،
+حوادث، محیط زیست، سلامت، سایر
+
+فقط JSON معتبر برگردان و متن اضافه ننویس.
+
+ساختار:
 {{
   "items": [
     {{
@@ -130,8 +231,8 @@ def summarize_with_ai(items):
       "keep": true,
       "category": "فناوری",
       "importance": 4,
-      "title": "عنوان فارسی کوتاه",
-      "summary": "خلاصهٔ یک‌جمله‌ای فارسی."
+      "title": "عنوان کوتاه فارسی",
+      "summary": "خلاصه یک جمله‌ای فارسی"
     }}
   ]
 }}
@@ -151,7 +252,7 @@ def summarize_with_ai(items):
             "messages": [
                 {
                     "role": "system",
-                    "content": "تو دبیر حرفه‌ای یک رسانه خبری فارسی هستی."
+                    "content": "تو دبیر حرفه‌ای اخبار جهان هستی."
                 },
                 {
                     "role": "user",
@@ -159,54 +260,81 @@ def summarize_with_ai(items):
                 }
             ],
             "temperature": 0.2,
-            "max_tokens": 1800
+            "max_tokens": 1200
         },
         timeout=90
     )
 
-    response.raise_for_status()
+    if not response.ok:
+        print("Cloudflare API error:", response.status_code)
+        print(response.text[:1000])
+        response.raise_for_status()
+
     result = response.json()
 
-    content = result["choices"][0]["message"]["content"]
-    content = content.strip()
+    token_usage = result.get("usage")
 
-    # حذف احتمالی علامت‌های Markdown
+    if not token_usage:
+        # بدون آمار مصرف، درخواست‌های بعدی متوقف می‌شوند
+        usage["blocked"] = True
+        save_state(state)
+        print("AI usage information was not returned.")
+        return None
+
+    input_tokens = token_usage.get("prompt_tokens")
+    output_tokens = token_usage.get("completion_tokens")
+
+    if input_tokens is None or output_tokens is None:
+        usage["blocked"] = True
+        save_state(state)
+        print("AI token usage data is incomplete.")
+        return None
+
+    # تخمین Neurons بر اساس تعرفه مدل
+    neurons = (
+        int(input_tokens) * 40909 / 1_000_000
+        + int(output_tokens) * 290909 / 1_000_000
+    )
+
+    usage["neurons"] += neurons
+    save_state(state)
+
+    print(
+        f"Estimated daily usage: "
+        f"{usage['neurons']:.1f} / {DAILY_NEURON_LIMIT} Neurons"
+    )
+
+    content = result["choices"][0]["message"]["content"].strip()
+
     content = re.sub(r"^```(?:json)?\s*", "", content)
     content = re.sub(r"\s*```$", "", content)
 
     return json.loads(content)
 
 
-def send_message(text):
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-
-    response = requests.post(
-        url,
-        data={
-            "chat_id": CHANNEL,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True
-        },
-        timeout=30
-    )
-
-    response.raise_for_status()
-
-    if not response.json().get("ok"):
-        raise RuntimeError("Telegram send failed")
-
+# ---------------- MAIN ----------------
 
 def main():
-    seen_links, seen_titles = load_history()
+
+    state = load_state()
+
+    seen_links = set(state["links"])
+    seen_titles = state["titles"]
 
     feed = feedparser.parse(RSS_URL)
+
+    if feed.bozo and not feed.entries:
+        print("RSS feed could not be loaded.")
+        return
+
     now = datetime.now(timezone.utc)
 
     candidates = []
 
     for item in feed.entries:
+
         link = item.get("link", "")
+
         if not link or link in seen_links:
             continue
 
@@ -231,22 +359,35 @@ def main():
         reverse=True
     )
 
-    # در هر اجرا حداکثر ۸ خبر برای هوش مصنوعی
-    candidates = candidates[:8]
+    candidates = candidates[:MAX_NEWS_PER_RUN]
 
     if not candidates:
         print("No new news.")
         return
 
-    print(f"Sending {len(candidates)} news items to AI...")
+    print(f"Found {len(candidates)} new news items.")
 
-    # اگر درخواست هوش مصنوعی شکست بخورد، خبرها را منتشر نمی‌کنیم
-    ai_result = summarize_with_ai(candidates)
+    ai_result = summarize_with_ai(candidates, state)
+
+    if ai_result is None:
+        print("AI did not process this batch.")
+        return
+
     results = ai_result.get("items", [])
+
+    # لینک تمام خبرهای بررسی‌شده ثبت می‌شود
+    for item in candidates:
+        link = item.get("link", "")
+
+        if link:
+            seen_links.add(link)
 
     published_count = 0
 
+    batch_titles = []
+
     for result in results:
+
         try:
             index = int(result.get("id", -1))
 
@@ -254,10 +395,8 @@ def main():
                 continue
 
             item = candidates[index]
-            link = item.get("link", "")
 
             if not result.get("keep", False):
-                seen_links.add(link)
                 continue
 
             title = clean(result.get("title", ""))
@@ -267,17 +406,16 @@ def main():
             importance = int(result.get("importance", 0))
 
             if not title or not summary or importance < 3:
-                seen_links.add(link)
                 continue
 
             if category not in CATEGORIES:
                 category = "سایر"
 
-            if is_similar(title, seen_titles):
-                seen_links.add(link)
+            if is_duplicate(title, seen_titles + batch_titles):
                 continue
 
             source_data = item.get("source", {})
+
             source = (
                 source_data.get("title", "Google News")
                 if hasattr(source_data, "get")
@@ -286,7 +424,13 @@ def main():
 
             emoji = CATEGORIES[category]
 
+            breaking = (
+                "🚨 <b>خبر فوری</b>\n\n"
+                if importance == 5 else ""
+            )
+
             message = (
+                f"{breaking}"
                 f"🌍 <b>اخبار جهان</b>\n\n"
                 f"{emoji} <b>{html.escape(category)}</b>\n\n"
                 f"📰 <b>{html.escape(title)}</b>\n\n"
@@ -296,16 +440,22 @@ def main():
 
             send_message(message)
 
-            seen_links.add(link)
-            seen_titles.append(title)
+            batch_titles.append(title)
             published_count += 1
 
         except Exception as error:
-            print(f"Skipping one item: {error}")
+            print("News processing error:", error)
 
-    save_history(seen_links, seen_titles)
+    state["links"] = list(seen_links)
+    state["titles"] = seen_titles + batch_titles
+
+    save_state(state)
 
     print(f"Published {published_count} news items.")
+    print(
+        f"Estimated daily usage: "
+        f"{state['usage']['neurons']:.1f} Neurons"
+    )
 
 
 if __name__ == "__main__":
