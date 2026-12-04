@@ -6,7 +6,6 @@ import html
 import calendar
 import requests
 import feedparser
-
 from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
 
@@ -260,7 +259,7 @@ def summarize_with_ai(items, state):
                 }
             ],
             "temperature": 0.2,
-            "max_tokens": 1200
+            "max_tokens": 2200
         },
         timeout=90
     )
@@ -309,7 +308,36 @@ def summarize_with_ai(items, state):
     content = re.sub(r"^```(?:json)?\s*", "", content)
     content = re.sub(r"\s*```$", "", content)
 
-    return json.loads(content)
+    
+    try:
+        parsed = json.loads(content)
+
+    except json.JSONDecodeError:
+        # تلاش برای پیدا کردن JSON داخل پاسخ
+        start = content.find("{")
+        end = content.rfind("}")
+
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(content[start:end + 1])
+            except json.JSONDecodeError:
+                print("AI returned invalid JSON:")
+                print(content[:1500])
+                return None
+        else:
+            print("AI did not return JSON:")
+            print(content[:1500])
+            return None
+
+    if not isinstance(parsed, dict):
+        print("AI response is not a JSON object.")
+        return None
+
+    if not isinstance(parsed.get("items"), list):
+        print("AI response has no valid items list.")
+        return None
+
+    return parsed
 
 
 # ---------------- MAIN ----------------
