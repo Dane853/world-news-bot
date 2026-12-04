@@ -319,6 +319,7 @@ def make_prompt(items):
 """
 
 
+
 def call_ai(provider, prompt):
     if provider == "cloudflare":
         if not CF_TOKEN or not CF_ACCOUNT:
@@ -373,33 +374,32 @@ def call_ai(provider, prompt):
         )
 
     result = response.json()
-
     choices = result.get("choices") or []
 
-if not choices:
-    raise RuntimeError("AI returned no choices")
+    if not choices:
+        raise RuntimeError("AI returned no choices")
 
-message = choices[0].get("message") or {}
-content = message.get("content")
+    message = choices[0].get("message") or {}
+    content = message.get("content")
 
-if isinstance(content, list):
-    content = "".join(
-        part.get("text", "")
-        for part in content
-        if isinstance(part, dict)
-    )
+    if isinstance(content, list):
+        content = "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict)
+        )
 
-if not isinstance(content, str) or not content.strip():
-    raise RuntimeError(
-        f"AI returned empty content. "
-        f"Finish reason: {choices[0].get('finish_reason')}"
-    )
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError(
+            f"AI returned empty content. "
+            f"Finish reason: {choices[0].get('finish_reason')}"
+        )
 
-content = content.strip()
-content = re.sub(r"^```(?:json)?\s*", "", content)
-content = re.sub(r"\s*```$", "", content)
+    content = content.strip()
+    content = re.sub(r"^```(?:json)?\s*", "", content)
+    content = re.sub(r"\s*```$", "", content)
 
-return json.loads(content)
+    return json.loads(content)
 
 
 def summarize(items, state):
