@@ -84,7 +84,53 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
+# ================= REMOTE CONFIG =================
 
+NEWS_CONFIG_URL = os.getenv("NEWS_CONFIG_URL", "")
+NEWS_CONFIG_SECRET = os.getenv("NEWS_CONFIG_SECRET", "")
+
+def get_remote_config():
+    fallback = {
+        "paused": False,
+        "channels": [CHANNEL]
+    }
+
+    if not NEWS_CONFIG_URL or not NEWS_CONFIG_SECRET:
+        logging.warning("Remote config credentials missing")
+        return fallback
+
+    try:
+        response = requests.get(
+            NEWS_CONFIG_URL,
+            headers={
+                "Authorization": f"Bearer {NEWS_CONFIG_SECRET}"
+            },
+            timeout=20
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if not isinstance(data, dict):
+            raise ValueError("Invalid config format")
+
+        channels = data.get("channels", [])
+        if not isinstance(channels, list):
+            raise ValueError("Invalid channels list")
+
+        channels = list(dict.fromkeys(
+            str(channel).strip()
+            for channel in channels
+            if isinstance(channel, str) and channel.strip()
+        ))
+
+        return {
+            "paused": bool(data.get("paused", False)),
+            "channels": channels
+        }
+
+    except Exception:
+        logging.exception("Could not load remote config")
+        return fallback
 # ================= TEXT HELPERS =================
 
 def clean(value):
@@ -514,19 +560,20 @@ def format_caption(news, original):
 
 
 def publish_news(news, original, reply_to=None):
+    config = get_remote_config()
+
+    if config.get("paused"):
+        logging.info("Publishing is paused")
+        return None
+
+    channels = config.get("channels") or [CHANNEL]
+    channels = list(dict.fromkeys(channels))
+
     caption = format_caption(news, original)
     media = original.get("media") or {}
 
-    # Telegram media captions are limited; use a normal text post for long copy.
     if len(caption) > 950:
         media = {}
-
-    reply_parameters = None
-    if reply_to:
-        reply_parameters = json.dumps(
-            {"message_id": int(reply_to)},
-            ensure_ascii=False
-        )
 
     if media.get("type") == "video":
         method = "sendVideo"
@@ -538,34 +585,75 @@ def publish_news(news, original, reply_to=None):
         method = "sendMessage"
         media_field = None
 
-    data = {"chat_id": CHANNEL, "parse_mode": "HTML"}
-    if reply_parameters:
-        data["reply_parameters"] = reply_parameters
+    first_message_id = None
+    primary_message_id = None
 
-    if media_field:
-        data[media_field] = media["url"]
-        data["caption"] = caption
-    else:
-        data["text"] = caption
-        data["disable_web_page_preview"] = "true"
-
-    try:
-        result = telegram_call(method, data)
-    except Exception:
-        if not media_field:
-            raise
-        logging.exception("Media send failed; retrying as text")
-        text_data = {
-            "chat_id": CHANNEL,
-            "text": caption,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": "true",
+    for channel in channels:
+        data = {
+            "chat_id": channel,
+            "parse_mode": "HTML"
         }
-        if reply_parameters:
-            text_data["reply_parameters"] = reply_parameters
-        result = telegram_call("sendMessage", text_data)
 
-    return result["message_id"]
+        # Reply only in the original primary channel.
+        if reply_to and channel == CHANNEL:
+            data["reply_parameters"] = json.dumps(
+                {"message_id": int(reply_to)}
+            )
+
+        if media_field:
+            data[media_field] = media["url"]
+            data["caption"] = caption
+        else:
+            data["text"] = caption
+            data["disable_web_page_preview"] = "true"
+
+        try:
+            result = telegram_call(method, data)
+
+        except Exception:
+            if not media_field:
+                logging.exception(
+                    "News send failed for %s", channel
+                )
+                continue
+
+            logging.exception(
+                "Media send failed for %s; retrying as text",
+                channel
+            )
+
+            text_data = {
+                "chat_id": channel,
+                "text": caption,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": "true"
+            }
+
+            if reply_to and channel == CHANNEL:
+                text_data["reply_parameters"] = json.dumps(
+                    {"message_id": int(reply_to)}
+                )
+
+            try:
+                result = telegram_call(
+                    "sendMessage", text_data
+                )
+            except Exception:
+                logging.exception(
+                    "Text fallback failed for %s", channel
+                )
+                continue
+
+        message_id = result.get("message_id")
+
+        if message_id:
+            if first_message_id is None:
+                first_message_id = message_id
+
+            if channel == CHANNEL:
+                primary_message_id = message_id
+
+    return primary_message_id or first_message_id
 
 
 def set_reaction(message_id, category, importance):
