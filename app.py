@@ -165,27 +165,47 @@ def safe_int(value, default=0):
 
 
 def safe_json_object(content):
-    """Parse a complete JSON object; never accept an incomplete AI response."""
+    """Safely parse and repair malformed AI JSON responses."""
+
     if isinstance(content, list):
         content = "".join(
-            part.get("text", "") for part in content
+            str(part.get("text", ""))
+            for part in content
             if isinstance(part, dict)
         )
+
     if not isinstance(content, str) or not content.strip():
         raise RuntimeError("AI returned empty content")
 
     text = content.strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
-    text = re.sub(r"\s*```$", "", text)
+    text = re.sub(r"^\s*```(?:json)?\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*```\s*$", "", text)
 
     start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        raise RuntimeError("AI response did not contain a complete JSON object")
 
-    parsed = json.loads(text[start:end + 1])
+    if start < 0:
+        raise RuntimeError("AI response contains no JSON object")
+
+    candidate = text[start:]
+
+    try:
+        parsed = json.loads(candidate)
+
+    except json.JSONDecodeError:
+        from json_repair import loads as repair_json_loads
+
+        try:
+            parsed = repair_json_loads(candidate)
+            logging.warning("AI JSON was malformed and repaired")
+        except Exception as exc:
+            raise RuntimeError("AI JSON repair failed") from exc
+
     if not isinstance(parsed, dict):
         raise RuntimeError("AI response JSON is not an object")
+
+    if not isinstance(parsed.get("items"), list):
+        raise RuntimeError("AI JSON does not contain a valid items list")
+
     return parsed
 
 
