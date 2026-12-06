@@ -28,6 +28,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run news bot
+
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
@@ -37,13 +38,15 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           NEWS_CONFIG_URL: ${{ secrets.NEWS_CONFIG_URL }}
           NEWS_CONFIG_SECRET: ${{ secrets.NEWS_CONFIG_SECRET }}
-        run: python app.py
+        run: |
+          python app.py
+          python market_alerts.py
 
       - name: Save news history
         run: |
           git config user.name "World News Bot"
           git config user.email "bot@users.noreply.github.com"
-          git add seen.json stories.json
+          git add seen.json stories.json market_state.json
           if ! git diff --cached --quiet; then
             git commit -m "Update news and story history"
             git push
