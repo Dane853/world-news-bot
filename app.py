@@ -712,7 +712,7 @@ def maybe_send_daily_report(state):
     telegram_call(
         "sendMessage",
         {
-            "chat_id": CHANNEL,
+            "chat_id": os.getenv("TELEGRAM_ADMIN_ID"), 
             "text": "\n".join(lines),
             "parse_mode": "HTML",
             "disable_web_page_preview": "true",
